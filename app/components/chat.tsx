@@ -18,6 +18,8 @@ import ReturnIcon from "../icons/return.svg";
 import CopyIcon from "../icons/copy.svg";
 import SpeakIcon from "../icons/speak.svg";
 import SpeakStopIcon from "../icons/speak-stop.svg";
+import MicrophoneIcon from "../icons/microphone.svg";
+import MicrophoneOffIcon from "../icons/microphone-off.svg";
 import LoadingIcon from "../icons/three-dots.svg";
 import LoadingButtonIcon from "../icons/loading.svg";
 import PromptIcon from "../icons/prompt.svg";
@@ -503,6 +505,10 @@ export function ChatActions(props: {
   setShowShortcutKeyModal: React.Dispatch<React.SetStateAction<boolean>>;
   setUserInput: (input: string) => void;
   setShowChatSidePanel: React.Dispatch<React.SetStateAction<boolean>>;
+  uploadDocument?: () => void;
+  uploadingDocument?: boolean;
+  toggleRecording?: () => void;
+  isRecording?: boolean;
 }) {
   const config = useAppConfig();
   const navigate = useNavigate();
@@ -628,6 +634,27 @@ export function ChatActions(props: {
             icon={props.uploading ? <LoadingButtonIcon /> : <ImageIcon />}
           />
         )}
+
+        {props.uploadDocument && (
+          <ChatAction
+            onClick={props.uploadDocument}
+            text="文档"
+            icon={
+              props.uploadingDocument ? <LoadingButtonIcon /> : <PromptIcon />
+            }
+          />
+        )}
+
+        {props.toggleRecording && (
+          <ChatAction
+            onClick={props.toggleRecording}
+            text={props.isRecording ? "停止" : "语音"}
+            icon={
+              props.isRecording ? <MicrophoneOffIcon /> : <MicrophoneIcon />
+            }
+          />
+        )}
+
         <ChatAction
           onClick={nextTheme}
           text={Locale.Chat.InputActions.Theme[theme]}
@@ -1034,6 +1061,19 @@ function _Chat() {
   const [attachImages, setAttachImages] = useState<string[]>([]);
   const [uploading, setUploading] = useState(false);
 
+  const [attachedDocument, setAttachedDocument] = useState<{
+    context_id: string;
+    filename: string;
+    md_content?: string;
+  } | null>(null);
+  const [uploadingDocument, setUploadingDocument] = useState(false);
+
+  const [isRecording, setIsRecording] = useState(false);
+  const [mediaRecorder, setMediaRecorder] = useState<MediaRecorder | null>(
+    null,
+  );
+  const [audioChunks, setAudioChunks] = useState<Blob[]>([]);
+
   // prompt hints
   const promptStore = usePromptStore();
   const [promptHints, setPromptHints] = useState<RenderPrompt[]>([]);
@@ -1112,9 +1152,16 @@ function _Chat() {
       return;
     }
     setIsLoading(true);
-    chatStore
-      .onUserInput(userInput, attachImages)
-      .then(() => setIsLoading(false));
+
+    let finalInput = userInput;
+    if (attachedDocument?.md_content) {
+      finalInput = `[文档内容: ${attachedDocument.filename}]\n\n${attachedDocument.md_content}\n\n---\n\n用户问题: ${userInput}`;
+    }
+
+    chatStore.onUserInput(finalInput, attachImages).then(() => {
+      setIsLoading(false);
+      setAttachedDocument(null);
+    });
     setAttachImages([]);
     chatStore.setLastInput(userInput);
     setUserInput("");
@@ -1597,6 +1644,282 @@ function _Chat() {
     setAttachImages(images);
   }
 
+  async function uploadDocument() {
+    const fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.accept =
+      ".pdf,.txt,.md,.doc,.docx,application/pdf,text/plain,text/markdown";
+    fileInput.multiple = false;
+
+    fileInput.onchange = async (event: any) => {
+      const file = event.target.files?.[0];
+      if (!file) return;
+
+      setUploadingDocument(true);
+
+      try {
+        const formData = new FormData();
+        formData.append("file", file);
+
+        // 直接使用 window.fetch 绕过 Next.js 的全局 patch
+        const backendUrl =
+          process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
+        const response = await window.fetch(
+          `${backendUrl}/api/v1/gateway/upload`,
+          {
+            method: "POST",
+            body: formData,
+          },
+        );
+
+        const result = await response.json();
+
+        if (result.code === 0) {
+          setAttachedDocument({
+            context_id: result.context_id,
+            filename: file.name,
+            md_content: result.md_content,
+          });
+          showToast(`✅ ${file.name} 已附加`);
+        } else {
+          showToast(`❌ ${result.msg || "上传失败"}`, "error");
+        }
+      } catch (error) {
+        console.error("[Document Upload] Error:", error);
+        showToast("❌ 文档上传失败", "error");
+      } finally {
+        setUploadingDocument(false);
+      }
+    };
+
+    fileInput.click();
+  }
+
+  function removeAttachedDocument() {
+    setAttachedDocument(null);
+  }
+
+  async function startRecording() {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      const chunks: Blob[] = [];
+
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) {
+          chunks.push(event.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        const audioBlob = new Blob(chunks, { type: "audio/webm" });
+        await sendAudioToBackend(audioBlob);
+
+        stream.getTracks().forEach((track) => track.stop());
+        setIsRecording(false);
+        setMediaRecorder(null);
+        setAudioChunks([]);
+      };
+
+      recorder.start();
+      setIsRecording(true);
+      setMediaRecorder(recorder);
+      setAudioChunks(chunks);
+
+      showToast("🎤 开始录音，再次点击停止");
+    } catch (error) {
+      console.error("[Recording] Error:", error);
+      showToast("❌ 无法访问麦克风", "error");
+    }
+  }
+
+  function stopRecording() {
+    if (mediaRecorder && mediaRecorder.state !== "inactive") {
+      mediaRecorder.stop();
+      showToast("⏹️ 正在识别语音...");
+    }
+  }
+
+  async function convertWebMToWav(webmBlob: Blob): Promise<Blob> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = async (event) => {
+        try {
+          const arrayBuffer = event.target?.result as ArrayBuffer;
+          const audioContext = new (window.AudioContext ||
+            (window as any).webkitAudioContext)();
+
+          // 解码音频数据
+          const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
+
+          // 转换为单声道 16kHz
+          const sampleRate = 16000;
+          const numChannels = 1;
+          const length =
+            audioBuffer.length * (sampleRate / audioBuffer.sampleRate);
+
+          // 创建新的音频缓冲区
+          const offlineContext = new OfflineAudioContext(
+            numChannels,
+            length,
+            sampleRate,
+          );
+          const source = offlineContext.createBufferSource();
+
+          // 重采样
+          const resampledBuffer = offlineContext.createBuffer(
+            numChannels,
+            length,
+            sampleRate,
+          );
+
+          for (let channel = 0; channel < numChannels; channel++) {
+            const oldData = audioBuffer.getChannelData(
+              channel % audioBuffer.numberOfChannels,
+            );
+            const newData = resampledBuffer.getChannelData(channel);
+
+            for (let i = 0; i < length; i++) {
+              const oldIndex = Math.floor(
+                i * (audioBuffer.sampleRate / sampleRate),
+              );
+              newData[i] = oldData[oldIndex] || 0;
+            }
+          }
+
+          source.buffer = resampledBuffer;
+          source.connect(offlineContext.destination);
+          source.start();
+
+          const renderedBuffer = await offlineContext.startRendering();
+
+          // 转换为 WAV 格式
+          const wavBlob = bufferToWave(renderedBuffer, length);
+          resolve(wavBlob);
+
+          audioContext.close();
+        } catch (error) {
+          reject(error);
+        }
+      };
+
+      reader.onerror = () => reject(new Error("Failed to read audio blob"));
+      reader.readAsArrayBuffer(webmBlob);
+    });
+  }
+
+  function bufferToWave(buffer: AudioBuffer, len: number): Blob {
+    const numOfChan = buffer.numberOfChannels;
+    const length = len * numOfChan * 2 + 44;
+    const bufferArray = new ArrayBuffer(length);
+    const view = new DataView(bufferArray);
+    const channels = [];
+    let offset = 0;
+    let pos = 0;
+
+    // 写入 WAV 文件头
+    setUint32(0x46464952); // "RIFF"
+    setUint32(length - 8); // file length - 8
+    setUint32(0x45564157); // "WAVE"
+
+    setUint32(0x20746d66); // "fmt " chunk
+    setUint32(16); // length = 16
+    setUint16(1); // PCM (uncompressed)
+    setUint16(numOfChan);
+    setUint32(buffer.sampleRate);
+    setUint32(buffer.sampleRate * 2 * numOfChan); // avg. bytes/sec
+    setUint16(numOfChan * 2); // block-align
+    setUint16(16); // 16-bit (hardcoded in this example)
+
+    setUint32(0x61746164); // "data" - chunk
+    setUint32(length - pos - 4); // chunk length
+
+    // 写入音频数据
+    for (let i = 0; i < buffer.numberOfChannels; i++) {
+      channels.push(buffer.getChannelData(i));
+    }
+
+    while (pos < length) {
+      for (let i = 0; i < numOfChan; i++) {
+        let sample = Math.max(-1, Math.min(1, channels[i][offset])); // clamp
+        sample = sample < 0 ? sample * 0x8000 : sample * 0x7fff; // convert to 16-bit
+        view.setInt16(pos, sample, true); // write 16-bit sample
+        pos += 2;
+      }
+      offset++;
+    }
+
+    return new Blob([bufferArray], { type: "audio/wav" });
+
+    function setUint16(data: number) {
+      view.setUint16(pos, data, true);
+      pos += 2;
+    }
+
+    function setUint32(data: number) {
+      view.setUint32(pos, data, true);
+      pos += 4;
+    }
+  }
+
+  async function sendAudioToBackend(audioBlob: Blob) {
+    try {
+      // 检查音频大小（至少 1KB）
+      if (audioBlob.size < 1024) {
+        showToast("⚠️ 录音时间太短，请重新录制");
+        return;
+      }
+
+      console.log("[Audio] Sending WebM, size:", audioBlob.size);
+
+      const formData = new FormData();
+      formData.append("file", audioBlob, "recording.webm");
+      formData.append("user", session.id || "default_user");
+
+      const backendUrl =
+        process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:8000";
+      const response = await window.fetch(
+        `${backendUrl}/api/v1/gateway/audio-to-text`,
+        {
+          method: "POST",
+          body: formData,
+        },
+      );
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        console.error("[Audio-to-Text] Backend error:", errorData);
+        throw new Error(errorData.detail?.message || "语音识别失败");
+      }
+
+      const recognizedText = await response.text();
+
+      if (recognizedText.trim()) {
+        setUserInput(recognizedText);
+        showToast("✅ 识别成功");
+        setTimeout(() => {
+          inputRef.current?.focus();
+        }, 100);
+      } else {
+        showToast("⚠️ 未识别到内容");
+      }
+    } catch (error) {
+      console.error("[Audio-to-Text] Error:", error);
+      showToast(
+        `❌ ${error instanceof Error ? error.message : "语音识别失败"}`,
+        "error",
+      );
+    }
+  }
+
+  function toggleRecording() {
+    if (isRecording) {
+      stopRecording();
+    } else {
+      startRecording();
+    }
+  }
+
   // 快捷键 shortcut keys
   const [showShortcutKeyModal, setShowShortcutKeyModal] = useState(false);
 
@@ -2067,6 +2390,10 @@ function _Chat() {
                 setShowShortcutKeyModal={setShowShortcutKeyModal}
                 setUserInput={setUserInput}
                 setShowChatSidePanel={setShowChatSidePanel}
+                uploadDocument={uploadDocument}
+                uploadingDocument={uploadingDocument}
+                toggleRecording={toggleRecording}
+                isRecording={isRecording}
               />
               <label
                 className={clsx(styles["chat-input-panel-inner"], {
@@ -2075,6 +2402,37 @@ function _Chat() {
                 })}
                 htmlFor="chat-input"
               >
+                {attachedDocument && (
+                  <div
+                    className={styles["attach-images"]}
+                    style={{ marginBottom: 8 }}
+                  >
+                    <div
+                      className={styles["attach-image"]}
+                      style={{
+                        backgroundImage:
+                          "url('data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>📄</text></svg>')",
+                        backgroundColor: "#f0f0f0",
+                      }}
+                    >
+                      <div
+                        style={{
+                          padding: "4px 8px",
+                          fontSize: 12,
+                          color: "#333",
+                        }}
+                      >
+                        {attachedDocument.filename}
+                      </div>
+                      <div className={styles["attach-image-mask"]}>
+                        <DeleteImageButton
+                          deleteImage={removeAttachedDocument}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 <textarea
                   id="chat-input"
                   ref={inputRef}
