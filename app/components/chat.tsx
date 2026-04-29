@@ -1663,7 +1663,7 @@ function _Chat() {
 
         // 直接使用 window.fetch 绕过 Next.js 的全局 patch
         const backendUrl =
-          process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
+          process.env.NEXT_PUBLIC_BACKEND_URL || "http://123.207.72.88:4455";
         const response = await window.fetch(
           `${backendUrl}/api/v1/gateway/upload`,
           {
@@ -1877,7 +1877,7 @@ function _Chat() {
       formData.append("user", session.id || "default_user");
 
       const backendUrl =
-        process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:8000";
+        process.env.NEXT_PUBLIC_BACKEND_URL || "http://123.207.72.88:4455";
       const response = await window.fetch(
         `${backendUrl}/api/v1/gateway/audio-to-text`,
         {
