@@ -1682,11 +1682,11 @@ function _Chat() {
           });
           showToast(`✅ ${file.name} 已附加`);
         } else {
-          showToast(`❌ ${result.msg || "上传失败"}`, "error");
+          showToast(`❌ ${result.msg || "上传失败"}`);
         }
       } catch (error) {
         console.error("[Document Upload] Error:", error);
-        showToast("❌ 文档上传失败", "error");
+        showToast("❌ 文档上传失败");
       } finally {
         setUploadingDocument(false);
       }
@@ -1729,7 +1729,23 @@ function _Chat() {
       showToast("🎤 开始录音，再次点击停止");
     } catch (error) {
       console.error("[Recording] Error:", error);
-      showToast("❌ 无法访问麦克风", "error");
+      
+      // 提供更详细的错误信息
+      let errorMessage = "❌ 无法访问麦克风";
+      
+      if (error instanceof DOMException) {
+        if (error.name === "NotAllowedError") {
+          errorMessage = "❌ 麦克风权限被拒绝，请在浏览器设置中允许访问麦克风";
+        } else if (error.name === "NotFoundError") {
+          errorMessage = "❌ 未检测到麦克风设备";
+        } else if (error.name === "NotReadableError") {
+          errorMessage = "❌ 麦克风被其他应用占用";
+        } else if (error.name === "SecurityError") {
+          errorMessage = "❌ 需要使用HTTPS协议才能访问麦克风";
+        }
+      }
+      
+      showToast(errorMessage);
     }
   }
 
@@ -1907,7 +1923,6 @@ function _Chat() {
       console.error("[Audio-to-Text] Error:", error);
       showToast(
         `❌ ${error instanceof Error ? error.message : "语音识别失败"}`,
-        "error",
       );
     }
   }
